@@ -20,6 +20,22 @@ logger = logging.getLogger(__name__)
 TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 30
 
+# 422 capture issues PayPal answers by sending the buyer back to pick
+# another funding source for the same order.
+RETRY_FUNDING_ISSUES = frozenset(
+    {"INSTRUMENT_DECLINED", "REDIRECT_PAYER_FOR_ALTERNATE_FUNDING"}
+)
+# 422 capture issues after which this order cannot be paid.
+UNPAYABLE_ISSUES = frozenset(
+    {
+        "MAX_NUMBER_OF_PAYMENT_ATTEMPTS_EXCEEDED",
+        "PAYER_ACCOUNT_RESTRICTED",
+        "PAYER_CANNOT_PAY",
+        "PAYMENT_DENIED",
+        "TRANSACTION_REFUSED",
+    }
+)
+
 
 class WalletTokenRevoked(PaymentError):
     """PayPal no longer holds the vaulted payment method for this payer.
@@ -239,12 +255,55 @@ class PaypalPPCPProvider(BasicProvider):
             payment.change_status(PaymentStatus.REJECTED, "Buyer did not approve")
             return redirect(payment.get_failure_url())
 
-        capture_data = self.api_post(
-            f"{self.orders_url}/{order_id}/capture",
-            request_id=f"capture-{payment.token}",
-        )
+        try:
+            capture_data = self.api_post(
+                f"{self.orders_url}/{order_id}/capture",
+                request_id=self._capture_request_id(payment),
+            )
+        except requests.HTTPError as e:
+            return self._handle_capture_refusal(payment, order_data, e)
         self._set_attr(payment, "ppcp_capture", capture_data)
         return self._apply_capture_result(payment, capture_data)
+
+    def _capture_request_id(self, payment) -> str:
+        """Idempotency key of the current capture attempt.
+
+        A new key after each declined funding source: re-sending the
+        declined attempt's key could replay the decline instead of
+        charging what the buyer chose next.
+        """
+        attempt = self._get_attr(payment, "ppcp_capture_attempt") or 0
+        key = f"capture-{payment.token}"
+        return f"{key}-{attempt}" if attempt else key
+
+    def _handle_capture_refusal(self, payment, order_data, error):
+        """Answer a 422 capture refusal the buyer can act on.
+
+        Anything else (5xx, unclassified issues such as
+        ``ORDER_ALREADY_CAPTURED``) is re-raised.
+        """
+        response = error.response
+        if response.status_code != 422:
+            raise error
+        body = response.json()
+        issues = {d.get("issue") for d in body.get("details", [])}
+        message = f"PayPal refused capture: {', '.join(sorted(issues))}"
+        if issues & RETRY_FUNDING_ISSUES:
+            attempt = self._get_attr(payment, "ppcp_capture_attempt") or 0
+            self._set_attr(payment, "ppcp_capture_attempt", attempt + 1)
+            payment.save()
+            payment.change_status(
+                PaymentStatus.WAITING,
+                f"{message}; buyer sent back to choose another funding source",
+            )
+            return redirect(
+                self._get_link(body, ("redirect",))
+                or self._get_link(order_data, ("payer-action", "approve"))
+            )
+        if issues & UNPAYABLE_ISSUES:
+            payment.change_status(PaymentStatus.REJECTED, message)
+            return redirect(payment.get_failure_url())
+        raise error
 
     def _apply_capture_result(self, payment, capture_data):
         # change_status() persists ONLY status+message (update_fields), so

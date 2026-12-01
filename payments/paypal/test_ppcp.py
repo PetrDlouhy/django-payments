@@ -742,3 +742,126 @@ class CaptureWebhookTests(PaypalPPCPProviderTests):
         assert new_status is None
         assert self.payment.status == PaymentStatus.CONFIRMED
         assert "ppcp_refund_webhook" in json.loads(self.payment.extra_data)
+
+
+def paypal_response(status_code, body):
+    """A real requests.Response, so api_post's raise_for_status() runs for real."""
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = json.dumps(body).encode()
+    response.url = (
+        f"https://api-m.sandbox.paypal.com/v2/checkout/orders/{ORDER_ID}/capture"
+    )
+    return response
+
+
+def unprocessable_body(issue, redirect=True):
+    """PayPal's 422 capture body, as production logged it on 2026-12-01."""
+    links = [
+        {
+            "href": "https://developer.paypal.com/api/rest/reference/orders/v2/"
+            f"errors/#{issue}",
+            "rel": "information_link",
+            "method": "GET",
+        }
+    ]
+    if redirect:
+        links.append(
+            {
+                "href": "https://www.paypal.com/checkoutnow?token=" + ORDER_ID,
+                "rel": "redirect",
+                "method": "GET",
+            }
+        )
+    return {
+        "name": "UNPROCESSABLE_ENTITY",
+        "details": [
+            {
+                "issue": issue,
+                "description": "The instrument presented  was either declined by "
+                "the processor or bank, or it can't be used for this payment.",
+            }
+        ],
+        "message": "The requested action could not be performed, semantically "
+        "incorrect, or failed business validation.",
+        "debug_id": "e56a1231ae9c1",
+        "links": links,
+    }
+
+
+class CaptureDeclineTests(TestCase):
+    """The buyer's return must never 500 when PayPal refuses the capture."""
+
+    def setUp(self):
+        self.provider = PaypalPPCPProvider(
+            client_id="client-id",
+            secret="secret",
+            endpoint="https://api-m.sandbox.paypal.com",
+        )
+        self.provider.get_access_token = MagicMock(return_value="Bearer A21AAFs")
+        self.payment = PaymentStub()
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        self.request = RequestFactory().get(
+            self.payment.get_process_url(),
+            {"token": ORDER_ID, "PayerID": "PAYER123"},
+        )
+
+    def _capture(self, *responses):
+        with patch("payments.paypal.ppcp.requests.post", side_effect=responses) as post:
+            result = self.provider.process_data(self.payment, self.request)
+        return result, post
+
+    def test_instrument_declined_sends_buyer_back_to_paypal(self):
+        response, _ = self._capture(
+            paypal_response(422, unprocessable_body("INSTRUMENT_DECLINED"))
+        )
+        assert response.url == "https://www.paypal.com/checkoutnow?token=" + ORDER_ID
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+        assert "INSTRUMENT_DECLINED" in self.payment.persisted["message"]
+
+    def test_instrument_declined_without_redirect_link_uses_approve_link(self):
+        response, _ = self._capture(
+            paypal_response(
+                422, unprocessable_body("INSTRUMENT_DECLINED", redirect=False)
+            )
+        )
+        assert (
+            response.url
+            == "https://www.sandbox.paypal.com/checkoutnow?token=" + ORDER_ID
+        )
+
+    def test_capture_after_decline_uses_a_fresh_idempotency_key(self):
+        """Re-sending the declined attempt's PayPal-Request-Id could replay
+        the decline instead of charging the newly chosen funding source."""
+        _, first = self._capture(
+            paypal_response(422, unprocessable_body("INSTRUMENT_DECLINED"))
+        )
+        response, second = self._capture(paypal_response(201, capture_response()))
+
+        first_key = first.call_args.kwargs["headers"]["PayPal-Request-Id"]
+        second_key = second.call_args.kwargs["headers"]["PayPal-Request-Id"]
+        assert first_key == f"capture-{self.payment.token}"
+        assert second_key != first_key
+        assert self.payment.status == PaymentStatus.CONFIRMED
+        assert response.url == self.payment.get_success_url()
+
+    def test_unpayable_order_is_rejected_cleanly(self):
+        response, _ = self._capture(
+            paypal_response(422, unprocessable_body("PAYER_CANNOT_PAY"))
+        )
+        assert response.url == self.payment.get_failure_url()
+        assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+        assert "PAYER_CANNOT_PAY" in self.payment.persisted["message"]
+
+    def test_unknown_422_issue_still_raises(self):
+        """An issue we have not classified (ORDER_ALREADY_CAPTURED means the
+        money moved) must reach Sentry, not be written off as a decline."""
+        with pytest.raises(requests.HTTPError):
+            self._capture(
+                paypal_response(422, unprocessable_body("ORDER_ALREADY_CAPTURED"))
+            )
+        assert self.payment.status == PaymentStatus.WAITING
+
+    def test_server_error_still_raises(self):
+        with pytest.raises(requests.HTTPError):
+            self._capture(paypal_response(500, {"name": "INTERNAL_SERVER_ERROR"}))
