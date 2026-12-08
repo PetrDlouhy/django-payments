@@ -499,6 +499,15 @@ class PaypalPPCPProvider(BasicProvider):
             )
         return response.status_code == 404
 
+    def get_renewal_payment_source(self, payment, renew_token) -> dict:
+        """The ``payment_source`` of a renewal order charging ``renew_token``.
+
+        Override for tokens vaulted from another source, e.g. a card saved
+        through the JS SDK card fields, which PayPal charges as
+        ``card.vault_id`` with ``stored_credential``.
+        """
+        return {"token": {"id": renew_token, "type": "PAYMENT_METHOD_TOKEN"}}
+
     def autocomplete_with_wallet(self, payment) -> None:
         """Charge the vaulted PayPal payment token (merchant-initiated)."""
         renew_token = payment.get_renew_token()
@@ -507,9 +516,7 @@ class PaypalPPCPProvider(BasicProvider):
         body = {
             "intent": "CAPTURE",
             "purchase_units": [self.get_purchase_unit(payment)],
-            "payment_source": {
-                "token": {"id": renew_token, "type": "PAYMENT_METHOD_TOKEN"}
-            },
+            "payment_source": self.get_renewal_payment_source(payment, renew_token),
         }
         try:
             order_data = self.api_post(

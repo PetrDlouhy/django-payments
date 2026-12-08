@@ -279,6 +279,24 @@ class PaypalPPCPProviderTests(TestCase):
             "type": "PAYMENT_METHOD_TOKEN",
         }
 
+    def test_autocomplete_with_wallet_uses_overridden_payment_source(self):
+        class CardVaultProvider(PaypalPPCPProvider):
+            def get_renewal_payment_source(self, payment, renew_token):
+                return {"card": {"vault_id": renew_token}}
+
+        provider = CardVaultProvider(
+            client_id="client-id",
+            secret="secret",
+            endpoint="https://api-m.sandbox.paypal.com",
+            vault=True,
+        )
+        self.payment.renew_token = VAULT_ID
+        api = self._mock_api(provider, [capture_response()])
+        provider.autocomplete_with_wallet(self.payment)
+        assert self.payment.status == PaymentStatus.CONFIRMED
+        body = api.call_args_list[0].args[1]
+        assert body["payment_source"] == {"card": {"vault_id": VAULT_ID}}
+
     def test_autocomplete_with_wallet_captures_created_order(self):
         self.payment.renew_token = VAULT_ID
         created = {"id": ORDER_ID, "status": "CREATED"}
