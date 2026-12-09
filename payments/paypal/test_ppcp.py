@@ -848,6 +848,21 @@ class CaptureDeclineTests(TestCase):
             == "https://www.sandbox.paypal.com/checkoutnow?token=" + ORDER_ID
         )
 
+    def test_unapproved_order_sends_buyer_back_to_approve_it(self):
+        """A stale return URL reopened after a decline: PayPal answers
+        ORDER_NOT_APPROVED and asks to redirect the payer to the approve link."""
+        response, _ = self._capture(
+            paypal_response(
+                422, unprocessable_body("ORDER_NOT_APPROVED", redirect=False)
+            )
+        )
+        assert (
+            response.url
+            == "https://www.sandbox.paypal.com/checkoutnow?token=" + ORDER_ID
+        )
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+        assert "ORDER_NOT_APPROVED" in self.payment.persisted["message"]
+
     def test_capture_after_decline_uses_a_fresh_idempotency_key(self):
         """Re-sending the declined attempt's PayPal-Request-Id could replay
         the decline instead of charging the newly chosen funding source."""

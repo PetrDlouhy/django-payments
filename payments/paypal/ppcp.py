@@ -20,10 +20,14 @@ logger = logging.getLogger(__name__)
 TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 30
 
-# 422 capture issues PayPal answers by sending the buyer back to pick
-# another funding source for the same order.
-RETRY_FUNDING_ISSUES = frozenset(
-    {"INSTRUMENT_DECLINED", "REDIRECT_PAYER_FOR_ALTERNATE_FUNDING"}
+# 422 capture issues PayPal answers by sending the buyer back to approve the
+# same order (again), e.g. with another funding source.
+BUYER_ACTION_ISSUES = frozenset(
+    {
+        "INSTRUMENT_DECLINED",
+        "ORDER_NOT_APPROVED",
+        "REDIRECT_PAYER_FOR_ALTERNATE_FUNDING",
+    }
 )
 # 422 capture issues after which this order cannot be paid.
 UNPAYABLE_ISSUES = frozenset(
@@ -288,13 +292,13 @@ class PaypalPPCPProvider(BasicProvider):
         body = response.json()
         issues = {d.get("issue") for d in body.get("details", [])}
         message = f"PayPal refused capture: {', '.join(sorted(issues))}"
-        if issues & RETRY_FUNDING_ISSUES:
+        if issues & BUYER_ACTION_ISSUES:
             attempt = self._get_attr(payment, "ppcp_capture_attempt") or 0
             self._set_attr(payment, "ppcp_capture_attempt", attempt + 1)
             payment.save()
             payment.change_status(
                 PaymentStatus.WAITING,
-                f"{message}; buyer sent back to choose another funding source",
+                f"{message}; buyer sent back to PayPal",
             )
             return redirect(
                 self._get_link(body, ("redirect",))
