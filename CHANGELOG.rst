@@ -7,6 +7,11 @@ releases, in reverse chronological order.
 Unreleased
 ----------
 
+- PayPal: reopening the payment page of a confirmed or pre-authorized payment
+  redirects to its success URL. ``PaypalProvider.get_form()`` used to set it
+  back to ``waiting``, create a new PayPal payment that overwrote
+  ``transaction_id`` and the capture/refund links, and send the buyer to
+  PayPal again.
 - Stripe: a redelivered ``checkout.session.completed`` webhook no longer
   confirms the payment again. Only a payment that is still ``waiting`` or
   ``input`` is confirmed, so ``status_changed`` is not sent twice and a

@@ -270,6 +270,8 @@ class PaypalProvider(BasicProvider):
         return data
 
     def get_form(self, payment, data=None) -> NoReturn:
+        if payment.status in [PaymentStatus.CONFIRMED, PaymentStatus.PREAUTH]:
+            raise RedirectNeeded(payment.get_success_url())
         if not payment.id:
             payment.save()
         links = self._get_links(payment)

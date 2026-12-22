@@ -239,6 +239,27 @@ def test_provider_raises_redirect_needed_on_success(
     assert paypal_payment.transaction_id == transaction_id
 
 
+@pytest.mark.parametrize("status", [PaymentStatus.CONFIRMED, PaymentStatus.PREAUTH])
+def test_provider_keeps_paid_payment_on_reopened_form(
+    paypal_payment: Payment,
+    paypal_provider: PaypalProvider,
+    status: str,
+) -> None:
+    paypal_payment.status = status
+    paypal_payment.transaction_id = "PAY-1"
+    with (
+        patch("requests.post") as mocked_post,
+        patch("requests.request"),
+        pytest.raises(RedirectNeeded) as exc,
+    ):
+        paypal_provider.get_form(payment=paypal_payment)
+
+    assert str(exc.value) == paypal_payment.get_success_url()
+    assert paypal_payment.status == status
+    assert paypal_payment.transaction_id == "PAY-1"
+    mocked_post.assert_not_called()
+
+
 @patch("requests.request")
 @patch("requests.post")
 def test_provider_captures_payment(
