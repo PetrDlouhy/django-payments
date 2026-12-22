@@ -729,6 +729,36 @@ class CaptureWebhookTests(PaypalPPCPProviderTests):
         assert new_status is None
         assert self.payment.status == PaymentStatus.CONFIRMED
 
+    def test_completed_webhook_never_confirms_a_refunded_payment(self):
+        """PayPal redelivers an event until it is answered, even after a refund."""
+        self.payment.change_status(PaymentStatus.REFUNDED)
+
+        new_status = self.provider.apply_capture_webhook(self.payment, self._capture())
+
+        assert new_status is None
+        assert self.payment.persisted["status"] == PaymentStatus.REFUNDED
+
+    def test_pending_webhook_never_demotes_a_confirmed_payment(self):
+        """The PENDING event of an eCheck can arrive after its COMPLETED one."""
+        self.payment.change_status(PaymentStatus.CONFIRMED)
+
+        new_status = self.provider.apply_capture_webhook(
+            self.payment, self._capture(status="PENDING")
+        )
+
+        assert new_status is None
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+
+    def test_denial_never_demotes_a_refunded_payment(self):
+        self.payment.change_status(PaymentStatus.REFUNDED)
+
+        new_status = self.provider.apply_capture_webhook(
+            self.payment, self._capture(status="DENIED")
+        )
+
+        assert new_status is None
+        assert self.payment.persisted["status"] == PaymentStatus.REFUNDED
+
     def test_pending_capture_stays_waiting(self):
         new_status = self.provider.apply_capture_webhook(
             self.payment,

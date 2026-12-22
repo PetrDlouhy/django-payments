@@ -396,9 +396,10 @@ class PaypalPPCPProvider(BasicProvider):
         synchronous return flow. Returns the new status, or ``None`` when
         the event required no change.
 
-        A confirmed payment is never demoted by a later DENIED event:
-        PayPal can deliver events out of order, and only a genuine refund
-        may move a payment out of confirmed.
+        A confirmed or refunded payment is never changed by a capture event:
+        PayPal delivers events out of order and redelivers them until they
+        are answered, and only a genuine refund may move a payment out of
+        confirmed.
 
         Webhook *transport* (signature verification, payment lookup) is the
         integration's business - see the webhook section in the docs.
@@ -406,24 +407,24 @@ class PaypalPPCPProvider(BasicProvider):
         status = capture.get("status")
         self._set_attr(payment, "ppcp_capture_webhook", capture)
 
+        if payment.status in (PaymentStatus.CONFIRMED, PaymentStatus.REFUNDED):
+            if (status, payment.status) != ("COMPLETED", PaymentStatus.CONFIRMED):
+                logger.warning(
+                    "Ignoring PayPal %s webhook for already-%s payment %s",
+                    status,
+                    payment.status,
+                    payment.pk,
+                )
+            payment.save()
+            return None
+
         if status == "COMPLETED":
-            if payment.status == PaymentStatus.CONFIRMED:
-                payment.save()
-                return None
             self._book_capture(payment, capture)
             payment.change_status(PaymentStatus.CONFIRMED)
             self._finalize_wallet_payment(payment)
             return PaymentStatus.CONFIRMED
 
         if status in ("DENIED", "FAILED", "DECLINED"):
-            if payment.status == PaymentStatus.CONFIRMED:
-                logger.warning(
-                    "Ignoring PayPal %s webhook for already-confirmed payment %s",
-                    status,
-                    payment.pk,
-                )
-                payment.save()
-                return None
             payment.save()
             payment.change_status(PaymentStatus.REJECTED, f"PayPal capture {status}")
             return PaymentStatus.REJECTED
