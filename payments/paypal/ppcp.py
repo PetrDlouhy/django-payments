@@ -397,13 +397,13 @@ class PaypalPPCPProvider(BasicProvider):
     def _keep_after_lost_claim(self, payment, capture_id, key, data) -> bool:
         """Record ``data`` on a payment another callback booked to ``capture_id``.
 
-        The in-memory payment is stale, so its other fields are refreshed
-        first and only extra_data is written. Returns whether it was the same
+        The in-memory payment is stale, so it is refreshed first and only
+        extra_data is written. Returns whether it was the same
         capture (a different one was logged as a double charge).
         """
         if payment.transaction_id != capture_id:
             return False
-        payment.refresh_from_db(fields=["status", "extra_data"])
+        payment.refresh_from_db()
         self._set_attr(payment, key, data)
         payment.save(update_fields=["extra_data"])
         return True
@@ -472,7 +472,8 @@ class PaypalPPCPProvider(BasicProvider):
                     payment.status,
                     payment.pk,
                 )
-            payment.save()
+            # Only extra_data: the row may have been refunded since it was read.
+            payment.save(update_fields=["extra_data"])
             return None
 
         if status in ("COMPLETED", "PENDING"):

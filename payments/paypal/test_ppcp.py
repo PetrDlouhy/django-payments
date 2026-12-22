@@ -927,6 +927,32 @@ class ConcurrentCaptureTests(TestCase):
         extra_data = json.loads(self.payment.persisted["extra_data"])
         assert extra_data["ppcp_capture"]["id"] == ORDER_ID
 
+    def test_ignored_webhook_never_restores_a_refund_committed_meanwhile(self):
+        """The webhook read the payment confirmed, then an admin refund committed."""
+        self.payment.change_status(PaymentStatus.CONFIRMED)
+        read_confirmed = PaymentStub.objects.get(pk=self.payment.pk)
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.REFUNDED, captured_amount=0
+        )
+
+        self.provider.apply_capture_webhook(
+            read_confirmed, self._capture(status="PENDING")
+        )
+
+        persisted = self.payment.persisted
+        assert persisted["status"] == PaymentStatus.REFUNDED
+        assert persisted["captured_amount"] == 0
+        assert "ppcp_capture_webhook" in json.loads(persisted["extra_data"])
+
+    def test_losing_webhook_sees_the_booked_payment(self):
+        """Saves after a lost claim must not snapshot stale amounts (history)."""
+        self._book_by_return()
+
+        self.provider.apply_capture_webhook(self.read_by_webhook, self._capture())
+
+        assert self.read_by_webhook.status == PaymentStatus.CONFIRMED
+        assert self.read_by_webhook.captured_amount == self.payment.total
+
     def test_renewal_never_books_over_a_capture_booked_while_in_flight(self):
         def api_post(*args, **kwargs):
             PaymentStub.objects.filter(pk=self.payment.pk).update(
