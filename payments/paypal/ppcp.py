@@ -7,6 +7,7 @@ from decimal import Decimal
 from urllib.parse import urljoin
 
 import requests
+from django.db import transaction
 from django.shortcuts import redirect
 
 from payments import PaymentError
@@ -321,31 +322,35 @@ class PaypalPPCPProvider(BasicProvider):
             return redirect(payment.get_failure_url())
 
         capture = self._extract_capture(capture_data)
+        vault_id = self._vault_id(capture_data)
         if not self._claim_capture(payment, capture.get("id", "")):
-            if payment.transaction_id == capture.get("id"):
-                # The webhook booked this capture first; keep the capture
-                # response only the return carries.
-                payment.refresh_from_db(fields=["status", "extra_data"])
-                self._set_attr(payment, "ppcp_capture", capture_data)
-                payment.save(update_fields=["extra_data"])
+            # Only the return carries the capture response and the vault token.
+            kept = self._keep_after_lost_claim(
+                payment, capture.get("id"), "ppcp_capture", capture_data
+            )
+            if kept and vault_id and payment.status == PaymentStatus.CONFIRMED:
+                payment.set_renew_token(vault_id)
             return redirect(payment.get_success_url())
         if capture.get("status") != "COMPLETED":
             self._hold_pending_capture(payment, capture)
             return redirect(payment.get_success_url())
         self._book_capture(payment, capture)
+        if vault_id:
+            payment.set_renew_token(vault_id)
 
+        payment.change_status(PaymentStatus.CONFIRMED)
+        self._finalize_wallet_payment(payment)
+        return redirect(payment.get_success_url())
+
+    def _vault_id(self, capture_data) -> str | None:
+        """The PayPal wallet the checkout vaulted, if this variant vaults."""
         vault_data = (
             capture_data.get("payment_source", {})
             .get("paypal", {})
             .get("attributes", {})
             .get("vault", {})
         )
-        if self.vault and vault_data.get("id"):
-            payment.set_renew_token(vault_data["id"])
-
-        payment.change_status(PaymentStatus.CONFIRMED)
-        self._finalize_wallet_payment(payment)
-        return redirect(payment.get_success_url())
+        return vault_data.get("id") if self.vault else None
 
     @staticmethod
     def _extract_capture(capture_data) -> dict:
@@ -388,6 +393,20 @@ class PaypalPPCPProvider(BasicProvider):
                 booked,
             )
         return False
+
+    def _keep_after_lost_claim(self, payment, capture_id, key, data) -> bool:
+        """Record ``data`` on a payment another callback booked to ``capture_id``.
+
+        The in-memory payment is stale, so its other fields are refreshed
+        first and only extra_data is written. Returns whether it was the same
+        capture (a different one was logged as a double charge).
+        """
+        if payment.transaction_id != capture_id:
+            return False
+        payment.refresh_from_db(fields=["status", "extra_data"])
+        self._set_attr(payment, key, data)
+        payment.save(update_fields=["extra_data"])
+        return True
 
     def _book_capture(self, payment, capture) -> None:
         """Persist the settled capture's bookkeeping on the payment.
@@ -456,25 +475,27 @@ class PaypalPPCPProvider(BasicProvider):
             payment.save()
             return None
 
-        if status in ("COMPLETED", "PENDING") and not self._claim_capture(
-            payment, capture.get("id", "")
-        ):
-            return None
-
-        if status == "COMPLETED":
-            self._book_capture(payment, capture)
-            payment.change_status(PaymentStatus.CONFIRMED)
-            self._finalize_wallet_payment(payment)
-            return PaymentStatus.CONFIRMED
+        if status in ("COMPLETED", "PENDING"):
+            # One transaction, so the claim's row lock holds until the payment
+            # is booked: a second webhook for the same capture waits for it.
+            with transaction.atomic():
+                if not self._claim_capture(payment, capture.get("id", "")):
+                    self._keep_after_lost_claim(
+                        payment, capture.get("id"), "ppcp_capture_webhook", capture
+                    )
+                    return None
+                if status == "PENDING":
+                    self._hold_pending_capture(payment, capture)
+                    return PaymentStatus.WAITING
+                self._book_capture(payment, capture)
+                payment.change_status(PaymentStatus.CONFIRMED)
+                self._finalize_wallet_payment(payment)
+                return PaymentStatus.CONFIRMED
 
         if status in ("DENIED", "FAILED", "DECLINED"):
             payment.save()
             payment.change_status(PaymentStatus.REJECTED, f"PayPal capture {status}")
             return PaymentStatus.REJECTED
-
-        if status == "PENDING":
-            self._hold_pending_capture(payment, capture)
-            return PaymentStatus.WAITING
 
         logger.info(
             "Unhandled PayPal capture status %s for payment %s", status, payment.pk
@@ -616,14 +637,18 @@ class PaypalPPCPProvider(BasicProvider):
             )
             return
         capture = self._extract_capture(order_data)
-        if not self._claim_capture(payment, capture.get("id", "")):
-            return
-        if capture.get("status") != "COMPLETED":
-            self._hold_pending_capture(payment, capture)
-            return
-        self._book_capture(payment, capture)
-        payment.change_status(PaymentStatus.CONFIRMED)
-        self._finalize_wallet_payment(payment)
+        with transaction.atomic():
+            if not self._claim_capture(payment, capture.get("id", "")):
+                self._keep_after_lost_claim(
+                    payment, capture.get("id"), "ppcp_capture", order_data
+                )
+                return
+            if capture.get("status") != "COMPLETED":
+                self._hold_pending_capture(payment, capture)
+                return
+            self._book_capture(payment, capture)
+            payment.change_status(PaymentStatus.CONFIRMED)
+            self._finalize_wallet_payment(payment)
 
     def erase_wallet(self, token) -> None:
         """Delete the vaulted payment method (cancels future renewals).

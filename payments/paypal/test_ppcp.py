@@ -15,8 +15,10 @@ from unittest.mock import patch
 
 import pytest
 import requests
+from django.db import connection
 from django.test import RequestFactory
 from django.test import TestCase
+from django.test import TransactionTestCase
 from django.test import override_settings
 from testmain.models import Payment
 
@@ -895,6 +897,36 @@ class ConcurrentCaptureTests(TestCase):
         assert persisted["status"] == PaymentStatus.CONFIRMED
         assert "ppcp_capture" in json.loads(persisted["extra_data"])
 
+    def test_return_after_the_webhook_booked_still_vaults_the_wallet(self):
+        self.provider.apply_capture_webhook(self.read_by_webhook, self._capture())
+
+        self._book_by_return()
+
+        assert self.payment.renew_token_calls == [(VAULT_ID, {})]
+
+    def test_webhook_losing_to_the_return_still_records_its_event(self):
+        self._book_by_return()
+
+        self.provider.apply_capture_webhook(self.read_by_webhook, self._capture())
+
+        extra_data = json.loads(self.payment.persisted["extra_data"])
+        assert extra_data["ppcp_capture_webhook"]["id"] == CAPTURE_ID
+        assert "ppcp_capture" in extra_data
+
+    def test_renewal_losing_to_the_webhook_keeps_its_capture_response(self):
+        def api_post(*args, **kwargs):
+            self.provider.apply_capture_webhook(self.read_by_webhook, self._capture())
+            return capture_response()
+
+        self.payment.renew_token = VAULT_ID
+        self.provider.api_post = MagicMock(side_effect=api_post)
+
+        self.provider.autocomplete_with_wallet(self.payment)
+
+        assert self.confirmations == [self.payment.pk]
+        extra_data = json.loads(self.payment.persisted["extra_data"])
+        assert extra_data["ppcp_capture"]["id"] == ORDER_ID
+
     def test_renewal_never_books_over_a_capture_booked_while_in_flight(self):
         def api_post(*args, **kwargs):
             PaymentStub.objects.filter(pk=self.payment.pk).update(
@@ -912,6 +944,49 @@ class ConcurrentCaptureTests(TestCase):
 
         assert self.confirmations == []
         assert self.payment.persisted["transaction_id"] == EARLIER_CAPTURE_ID
+
+
+@override_settings(PAYMENT_HOST="example.com")
+class CaptureBookingTransactionTests(TransactionTestCase):
+    """Claim and booking share one transaction outside a request transaction.
+
+    The webhook view and renewal tasks run in autocommit. Were the claim its
+    own statement, its row lock would end before the booking, and a second
+    webhook for the same waiting capture could claim and confirm it again.
+    """
+
+    def setUp(self):
+        self.provider = PaypalPPCPProvider(
+            client_id="client-id",
+            secret="secret",
+            endpoint="https://api-m.sandbox.paypal.com",
+        )
+        self.provider.get_access_token = MagicMock(return_value="Bearer A21AAFs")
+        self.payment = make_payment()
+        self.booked_in_transaction = []
+        book_capture = self.provider._book_capture
+
+        def recording_book_capture(payment, capture):
+            self.booked_in_transaction.append(connection.in_atomic_block)
+            book_capture(payment, capture)
+
+        self.provider._book_capture = recording_book_capture
+
+    def test_webhook_books_in_the_claims_transaction(self):
+        self.provider.apply_capture_webhook(
+            self.payment,
+            {"id": CAPTURE_ID, "status": "COMPLETED", "amount": {"value": "14.31"}},
+        )
+
+        assert self.booked_in_transaction == [True]
+
+    def test_renewal_books_in_the_claims_transaction(self):
+        self.payment.renew_token = VAULT_ID
+        self.provider.api_post = MagicMock(return_value=capture_response())
+
+        self.provider.autocomplete_with_wallet(self.payment)
+
+        assert self.booked_in_transaction == [True]
 
 
 def paypal_response(status_code, body):
