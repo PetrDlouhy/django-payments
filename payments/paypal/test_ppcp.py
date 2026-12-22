@@ -18,10 +18,12 @@ import requests
 from django.test import RequestFactory
 from django.test import TestCase
 from django.test import override_settings
+from testmain.models import Payment
 
 from payments import PaymentError
 from payments import PaymentStatus
 from payments import RedirectNeeded
+from payments.signals import status_changed
 
 from .ppcp import PaypalPPCPProvider
 from .ppcp import WalletTokenRevoked
@@ -94,43 +96,31 @@ PERSISTED_FIELDS = (
 )
 
 
-class PaymentStub:
-    """Stub of the django-payments BasePayment surface used by the provider.
+class PaymentStub(Payment):
+    """testmain's Payment, recording the token hooks the provider calls.
 
-    ``save``/``change_status`` mimic BasePayment's persistence semantics --
-    ``change_status`` saves with ``update_fields=["status", "message"]``, so
-    any other field the provider assigned but did not save explicitly is
-    LOST. ``persisted`` holds what would have reached the database.
+    A real row, so partial saves and the conditional booking UPDATE behave
+    as in an application; ``persisted`` holds what reached the database.
     """
 
-    def __init__(self):
-        self.id = 42
-        self.pk = 42
-        self.token = "payment-token-uuid"
-        self.status = PaymentStatus.WAITING
-        self.message = ""
-        self.currency = "USD"
-        self.total = Decimal("14.31")
-        self.captured_amount = Decimal("0")
-        self.transaction_id = ""
-        self.description = "Plan purchase"
-        self.extra_data = ""
-        self.renew_token_calls = []
-        self.renew_token = None
-        self.persisted = {}
-        self.saved = False
+    renew_token = None
 
-    def save(self, update_fields=None):
-        self.saved = True
-        fields = update_fields if update_fields is not None else PERSISTED_FIELDS
-        for field in fields:
-            self.persisted[field] = getattr(self, field)
+    class Meta:
+        proxy = True
+        app_label = "testmain"
 
-    def change_status(self, status, message=""):
-        # Mirrors BasePayment.change_status: partial save on purpose.
-        self.status = status
-        self.message = message
-        self.save(update_fields=["status", "message"])
+    @property
+    def renew_token_calls(self):
+        return self.__dict__.setdefault("_renew_token_calls", [])
+
+    @property
+    def persisted(self):
+        rows = type(self).objects.filter(pk=self.pk).values(*PERSISTED_FIELDS)
+        return rows.first() or {}
+
+    @property
+    def saved(self):
+        return type(self).objects.filter(pk=self.pk).exists()
 
     def get_process_url(self):
         return f"/payments/process/{self.token}/"
@@ -148,6 +138,16 @@ class PaymentStub:
         self.renew_token_calls.append((token, kwargs))
 
 
+def make_payment():
+    return PaymentStub.objects.create(
+        variant="paypal-ppcp",
+        status=PaymentStatus.WAITING,
+        currency="USD",
+        total=Decimal("14.31"),
+        description="Plan purchase",
+    )
+
+
 @override_settings(PAYMENT_HOST="example.com")
 class PaypalPPCPProviderTests(TestCase):
     def setUp(self):
@@ -162,7 +162,7 @@ class PaypalPPCPProviderTests(TestCase):
             endpoint="https://api-m.sandbox.paypal.com",
             vault=True,
         )
-        self.payment = PaymentStub()
+        self.payment = make_payment()
         self.factory = RequestFactory()
 
     def _mock_api(self, provider, responses):
@@ -792,6 +792,128 @@ class CaptureWebhookTests(PaypalPPCPProviderTests):
         assert "ppcp_refund_webhook" in json.loads(self.payment.extra_data)
 
 
+EARLIER_CAPTURE_ID = "1AB23456CD789012E"
+
+
+@override_settings(PAYMENT_HOST="example.com")
+class ConcurrentCaptureTests(TestCase):
+    """Two callbacks racing for one payment row.
+
+    The buyer's return (or a renewal) books the capture while PayPal's
+    webhook for it is already on its way and has read the row as it was
+    before. The webhook landing second must neither confirm the payment
+    again nor overwrite what the first booking saved.
+    """
+
+    def setUp(self):
+        self.provider = PaypalPPCPProvider(
+            client_id="client-id",
+            secret="secret",
+            endpoint="https://api-m.sandbox.paypal.com",
+            vault=True,
+        )
+        self.provider.get_access_token = MagicMock(return_value="Bearer A21AAFs")
+        self.payment = make_payment()
+        self.read_by_webhook = PaymentStub.objects.get(pk=self.payment.pk)
+        self.confirmations = []
+        status_changed.connect(self._count_confirmation)
+        self.addCleanup(status_changed.disconnect, self._count_confirmation)
+
+    def _count_confirmation(self, sender, instance, **kwargs):
+        if instance.status == PaymentStatus.CONFIRMED:
+            self.confirmations.append(instance.pk)
+
+    def _capture(self, status="COMPLETED", capture_id=CAPTURE_ID):
+        return {
+            "id": capture_id,
+            "status": status,
+            "amount": {"currency_code": "USD", "value": "14.31"},
+        }
+
+    def _book_by_return(self):
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        self.provider.api_post = MagicMock(
+            return_value=capture_response(vault=VAULT_ID)
+        )
+        request = RequestFactory().get(
+            "/payments/process/", {"token": ORDER_ID, "PayerID": "PAYER123"}
+        )
+        self.provider.process_data(self.payment, request)
+
+    def test_webhook_read_before_the_return_booked_confirms_only_once(self):
+        self._book_by_return()
+
+        new_status = self.provider.apply_capture_webhook(
+            self.read_by_webhook, self._capture()
+        )
+
+        assert new_status is None
+        assert self.confirmations == [self.payment.pk]
+        persisted = self.payment.persisted
+        assert persisted["status"] == PaymentStatus.CONFIRMED
+        assert "ppcp_capture" in json.loads(persisted["extra_data"])
+
+    def test_pending_webhook_read_before_the_return_booked_never_demotes(self):
+        self._book_by_return()
+
+        new_status = self.provider.apply_capture_webhook(
+            self.read_by_webhook, self._capture(status="PENDING")
+        )
+
+        assert new_status is None
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+
+    def test_capture_held_pending_still_settles_by_webhook(self):
+        PaymentStub.objects.filter(pk=self.payment.pk).update(transaction_id=CAPTURE_ID)
+
+        new_status = self.provider.apply_capture_webhook(
+            self.read_by_webhook, self._capture()
+        )
+
+        assert new_status == PaymentStatus.CONFIRMED
+        assert self.payment.persisted["captured_amount"] == self.payment.total
+
+    def test_webhook_of_another_capture_never_rebinds_a_booked_payment(self):
+        self._book_by_return()
+
+        with self.assertLogs("payments.paypal.ppcp", level="ERROR") as logs:
+            new_status = self.provider.apply_capture_webhook(
+                self.read_by_webhook, self._capture(capture_id=EARLIER_CAPTURE_ID)
+            )
+
+        assert new_status is None
+        assert self.payment.persisted["transaction_id"] == CAPTURE_ID
+        assert EARLIER_CAPTURE_ID in logs.output[-1]
+
+    def test_return_after_the_webhook_booked_keeps_its_capture_response(self):
+        self.provider.apply_capture_webhook(self.read_by_webhook, self._capture())
+
+        self._book_by_return()
+
+        assert self.confirmations == [self.payment.pk]
+        persisted = self.payment.persisted
+        assert persisted["status"] == PaymentStatus.CONFIRMED
+        assert "ppcp_capture" in json.loads(persisted["extra_data"])
+
+    def test_renewal_never_books_over_a_capture_booked_while_in_flight(self):
+        def api_post(*args, **kwargs):
+            PaymentStub.objects.filter(pk=self.payment.pk).update(
+                transaction_id=EARLIER_CAPTURE_ID,
+                captured_amount=self.payment.total,
+                status=PaymentStatus.CONFIRMED,
+            )
+            return capture_response()
+
+        self.payment.renew_token = VAULT_ID
+        self.provider.api_post = MagicMock(side_effect=api_post)
+
+        with self.assertLogs("payments.paypal.ppcp", level="ERROR"):
+            self.provider.autocomplete_with_wallet(self.payment)
+
+        assert self.confirmations == []
+        assert self.payment.persisted["transaction_id"] == EARLIER_CAPTURE_ID
+
+
 def paypal_response(status_code, body):
     """A real requests.Response, so api_post's raise_for_status() runs for real."""
     response = requests.Response()
@@ -847,7 +969,7 @@ class CaptureDeclineTests(TestCase):
             endpoint="https://api-m.sandbox.paypal.com",
         )
         self.provider.get_access_token = MagicMock(return_value="Bearer A21AAFs")
-        self.payment = PaymentStub()
+        self.payment = make_payment()
         self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
         self.request = RequestFactory().get(
             self.payment.get_process_url(),

@@ -321,6 +321,14 @@ class PaypalPPCPProvider(BasicProvider):
             return redirect(payment.get_failure_url())
 
         capture = self._extract_capture(capture_data)
+        if not self._claim_capture(payment, capture.get("id", "")):
+            if payment.transaction_id == capture.get("id"):
+                # The webhook booked this capture first; keep the capture
+                # response only the return carries.
+                payment.refresh_from_db(fields=["status", "extra_data"])
+                self._set_attr(payment, "ppcp_capture", capture_data)
+                payment.save(update_fields=["extra_data"])
+            return redirect(payment.get_success_url())
         if capture.get("status") != "COMPLETED":
             self._hold_pending_capture(payment, capture)
             return redirect(payment.get_success_url())
@@ -350,6 +358,36 @@ class PaypalPPCPProvider(BasicProvider):
             f"PayPal capture response has no capture object: "
             f"order {capture_data.get('id')}"
         )
+
+    def _claim_capture(self, payment, capture_id) -> bool:
+        """Bind the payment to ``capture_id`` unless it is already settled.
+
+        A conditional UPDATE, so of two callbacks racing for one payment row
+        (the buyer's return and the capture webhook, which read the row
+        before the return committed) only one books and confirms. A
+        different capture on a booked payment means the payer was charged
+        twice: it is logged for a human to refund.
+        """
+        rows = type(payment)._default_manager.filter(pk=payment.pk)
+        claimed = (
+            rows.filter(transaction_id__in=("", capture_id))
+            .exclude(status__in=(PaymentStatus.CONFIRMED, PaymentStatus.REFUNDED))
+            .update(transaction_id=capture_id)
+        )
+        if claimed:
+            payment.transaction_id = capture_id
+            return True
+        booked = rows.values_list("transaction_id", flat=True).get()
+        payment.transaction_id = booked
+        if booked != capture_id:
+            logger.error(
+                "PayPal capture %s not booked: payment %s is already booked to"
+                " capture %s - the payer was charged twice, refund one of them",
+                capture_id,
+                payment.pk,
+                booked,
+            )
+        return False
 
     def _book_capture(self, payment, capture) -> None:
         """Persist the settled capture's bookkeeping on the payment.
@@ -416,6 +454,11 @@ class PaypalPPCPProvider(BasicProvider):
                     payment.pk,
                 )
             payment.save()
+            return None
+
+        if status in ("COMPLETED", "PENDING") and not self._claim_capture(
+            payment, capture.get("id", "")
+        ):
             return None
 
         if status == "COMPLETED":
@@ -546,7 +589,9 @@ class PaypalPPCPProvider(BasicProvider):
             payment.change_status(PaymentStatus.ERROR, f"PayPal renewal failed: {e}")
             return
         self._set_attr(payment, "ppcp_order", order_data)
-        payment.save()
+        # Only extra_data: a full save would overwrite a capture the webhook
+        # booked on this row while the order call was in flight.
+        payment.save(update_fields=["extra_data"])
         if order_data.get("status") != "COMPLETED":
             # Some accounts return CREATED and need an explicit capture step.
             # Wrapped like the order call above: an unhandled error here would
@@ -571,6 +616,8 @@ class PaypalPPCPProvider(BasicProvider):
             )
             return
         capture = self._extract_capture(order_data)
+        if not self._claim_capture(payment, capture.get("id", "")):
+            return
         if capture.get("status") != "COMPLETED":
             self._hold_pending_capture(payment, capture)
             return
