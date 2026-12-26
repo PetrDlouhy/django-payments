@@ -451,6 +451,21 @@ class PaypalPPCPProviderTests(TestCase):
         assert self.payment.persisted["transaction_id"] == CAPTURE_ID
         assert self.payment.persisted["captured_amount"] == Decimal("0")
 
+    def test_process_data_capture_of_another_amount_is_not_booked(self):
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        response = capture_response(vault=VAULT_ID)
+        capture = response["purchase_units"][0]["payments"]["captures"][0]
+        capture["amount"]["value"] = "0.01"
+        self._mock_api(self.vault_provider, [response])
+        request = self.factory.get(
+            self.payment.get_process_url(),
+            {"token": ORDER_ID, "PayerID": "PAYER123"},
+        )
+        self.vault_provider.process_data(self.payment, request)
+        assert self.payment.status == PaymentStatus.WAITING
+        assert self.payment.persisted["captured_amount"] == Decimal(0)
+        assert self.payment.renew_token_calls == []
+
     def test_process_data_pending_capture_does_not_arm_vault(self):
         response = self._pending_capture_response()
         response["payment_source"] = {
@@ -703,6 +718,24 @@ class CaptureWebhookTests(PaypalPPCPProviderTests):
         assert self.payment.status == PaymentStatus.CONFIRMED
         assert self.payment.persisted["transaction_id"] == CAPTURE_ID
         assert self.payment.persisted["captured_amount"] == self.payment.total
+
+    def test_capture_of_another_amount_is_not_booked(self):
+        capture = self._capture(amount={"currency_code": "USD", "value": "0.01"})
+
+        new_status = self.provider.apply_capture_webhook(self.payment, capture)
+
+        assert new_status == PaymentStatus.WAITING
+        assert self.payment.status == PaymentStatus.WAITING
+        assert self.payment.persisted["captured_amount"] == Decimal(0)
+        assert "0.01 USD" in self.payment.message
+
+    def test_capture_in_another_currency_is_not_booked(self):
+        capture = self._capture(amount={"currency_code": "EUR", "value": "14.31"})
+
+        new_status = self.provider.apply_capture_webhook(self.payment, capture)
+
+        assert new_status == PaymentStatus.WAITING
+        assert self.payment.persisted["captured_amount"] == Decimal(0)
 
     def test_completed_capture_is_idempotent(self):
         self.provider.apply_capture_webhook(self.payment, self._capture())
@@ -1001,7 +1034,11 @@ class CaptureBookingTransactionTests(TransactionTestCase):
     def test_webhook_books_in_the_claims_transaction(self):
         self.provider.apply_capture_webhook(
             self.payment,
-            {"id": CAPTURE_ID, "status": "COMPLETED", "amount": {"value": "14.31"}},
+            {
+                "id": CAPTURE_ID,
+                "status": "COMPLETED",
+                "amount": {"currency_code": "USD", "value": "14.31"},
+            },
         )
 
         assert self.booked_in_transaction == [True]

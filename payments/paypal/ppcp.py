@@ -334,6 +334,8 @@ class PaypalPPCPProvider(BasicProvider):
         if capture.get("status") != "COMPLETED":
             self._hold_pending_capture(payment, capture)
             return redirect(payment.get_success_url())
+        if self._hold_mismatched_capture(payment, capture):
+            return redirect(payment.get_success_url())
         self._book_capture(payment, capture)
         if vault_id:
             payment.set_renew_token(vault_id)
@@ -420,6 +422,29 @@ class PaypalPPCPProvider(BasicProvider):
         payment.captured_amount = payment.total
         payment.save()
 
+    def _hold_mismatched_capture(self, payment, capture) -> bool:
+        """Keep a payment in WAITING when the capture is not its amount.
+
+        The order is created with the payment's total, so a capture of any
+        other amount or currency needs a human. Returns whether it was held.
+        """
+        amount = capture.get("amount", {})
+        value, currency = amount.get("value"), amount.get("currency_code")
+        if (
+            value is not None
+            and Decimal(value) == payment.total
+            and currency == payment.currency
+        ):
+            return False
+        message = (
+            f"PayPal capture {capture.get('id')} is {value} {currency},"
+            f" the payment is {payment.total} {payment.currency}"
+        )
+        logger.error("Payment %s not booked: %s", payment.pk, message)
+        payment.save()
+        payment.change_status(PaymentStatus.WAITING, message)
+        return True
+
     def _hold_pending_capture(self, payment, capture) -> None:
         """Keep a payment whose capture has not settled in WAITING.
 
@@ -487,6 +512,8 @@ class PaypalPPCPProvider(BasicProvider):
                     return None
                 if status == "PENDING":
                     self._hold_pending_capture(payment, capture)
+                    return PaymentStatus.WAITING
+                if self._hold_mismatched_capture(payment, capture):
                     return PaymentStatus.WAITING
                 self._book_capture(payment, capture)
                 payment.change_status(PaymentStatus.CONFIRMED)
@@ -646,6 +673,8 @@ class PaypalPPCPProvider(BasicProvider):
                 return
             if capture.get("status") != "COMPLETED":
                 self._hold_pending_capture(payment, capture)
+                return
+            if self._hold_mismatched_capture(payment, capture):
                 return
             self._book_capture(payment, capture)
             payment.change_status(PaymentStatus.CONFIRMED)
